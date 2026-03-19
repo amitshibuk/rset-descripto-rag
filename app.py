@@ -1,51 +1,90 @@
-from flask import Flask, request, jsonify
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 import PyPDF2
 import io
 import re
-from function import *
+import asyncio
+from typing import Optional
+from function import chromaAdd, rdRAG
+
+app = FastAPI(title="REST Descripto RAG", version="2.0.0")
 
 
-app = Flask(__name__)
-
-@app.route('/extract_text', methods=['POST'])
-def extract_text():
-    if not request.files:
-        return jsonify({"error": "No files received"}), 400
+# ── /extract_text ──────────────────────────────────────────────────────────────
+@app.post("/extract_text")
+async def extract_text(request: Request):
+    form = await request.form()
+    event = form.get("event", "default_event")
 
     extracted_texts = ""
 
-    for key in request.files:
-        file = request.files[key]
-        filename = file.filename.lower()
+    for key, value in form.multi_items():
+        if key == "event":
+            continue
 
-        if filename.endswith('.pdf'):
-            try:
-                pdf_reader = PyPDF2.PdfReader(io.BytesIO(file.read()))
-                text = " ".join([page.extract_text() for page in pdf_reader.pages if page.extract_text()])
-                cleaned_text = re.sub(r'\s+', ' ', text).strip()
-                extracted_texts += f"{key}: {cleaned_text}"
-            except Exception as e:
-                return jsonify({"error": f"Failed to process {key}: {str(e)}"}), 500
+        # value is an UploadFile if it's a file field
+        if hasattr(value, "filename") and value.filename:
+            filename = value.filename.lower()
+            contents = await value.read()
+
+            if filename.endswith(".pdf"):
+                try:
+                    pdf_reader = PyPDF2.PdfReader(io.BytesIO(contents))
+                    text = " ".join(
+                        page.extract_text()
+                        for page in pdf_reader.pages
+                        if page.extract_text()
+                    )
+                    cleaned_text = re.sub(r"\s+", " ", text).strip()
+                    extracted_texts += f"{value.filename}: {cleaned_text} "
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to process {value.filename}: {str(e)}",
+                    )
+            else:
+                # Non-PDF file — skip silently
+                extracted_texts += f"{value.filename}: [non-PDF skipped] "
         else:
-            extracted_texts += f"{key}: {request.form.get(key, ' ')}"
+            # Plain text form field (not 'event') — include its value
+            extracted_texts += f"{key}: {value} "
 
-    event = request.form.get('event', 'default_event')
-    print(extracted_texts)
-    chromaAdd(extracted_texts, event)
-    return jsonify({
+    if not extracted_texts.strip():
+        raise HTTPException(status_code=400, detail="No processable content found.")
+
+    await asyncio.to_thread(chromaAdd, extracted_texts.strip(), event)
+
+    return JSONResponse(content={
         "message": "Files received and processed successfully.",
-        "extracted_texts": extracted_texts,
-        "event": event
+        "event": event,
+        "chunks_added": True,
     })
 
-# POST API
-@app.route('/prompt', methods=['POST'])
-def post_data():
-    data = request.json  # Get JSON data from request
-    if not data or 'input' not in data:
-        return jsonify({"error": "Invalid input"}), 400
-    result = rdRAG(data['input'])  # Call your function
-    return jsonify(result)
 
-if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+
+# ── /prompt ────────────────────────────────────────────────────────────────────
+class QueryRequest(BaseModel):
+    input: str
+    event: Optional[str] = None  # Optionally scope query to a specific event
+
+
+@app.post("/prompt")
+async def post_data(data: QueryRequest):
+    if not data.input:
+        raise HTTPException(status_code=400, detail="Invalid input")
+
+    # Run the RAG pipeline off the async event loop (CPU + network bound)
+    result = await asyncio.to_thread(rdRAG, data.input, data.event)
+    return JSONResponse(content={"response": result})
+
+
+# ── Health check ───────────────────────────────────────────────────────────────
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=5000, reload=True)
